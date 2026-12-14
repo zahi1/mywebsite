@@ -91,9 +91,9 @@
     <h1 class="hero__name" data-text="ZAHI EL HELOU">ZAHI EL HELOU</h1>
     <p class="hero__role">Software engineer: distributed systems, concurrency, numerical methods, data science, mobile and web.</p>
     <ul class="hero__stats">
-      <li><b data-count="17">17</b><span>repositories</span></li>
-      <li><b data-count="10">10</b><span>systems animated</span></li>
-      <li><b data-count="12">12</b><span>languages &amp; stacks</span></li>
+      <li><b>25</b><span>repositories</span></li>
+      <li><b>10</b><span>systems animated</span></li>
+      <li title="13 languages: C#, C++, CUDA, Go, Python, R, Kotlin, Swift, Dart, PHP, JavaScript, SQL, HTML/CSS · 23 frameworks and tools: .NET, ASP.NET Core, gRPC, RabbitMQ, SimpleRPC, OpenMP, Flutter, Android, Core NFC, Room, Retrofit, Flask, SQLAlchemy, scikit-learn, XGBoost, CausalNex, NumPy/SciPy, Jupyter, MySQL, PHPMailer, R forecast, igraph, Cisco Packet Tracer"><b>36</b><span>languages &amp; stacks</span></li>
     </ul>
     <a class="hero__cta" href="#index">Enter the lab <span aria-hidden="true">↓</span></a>
   </div>
@@ -107,7 +107,7 @@
     <li><a href="#concurrency"><span>02</span>Four ways to share work<em>C# · C++/OpenMP · Go · CUDA</em></a></li>
     <li><a href="#numerical"><span>03</span>10 recycling bins for Kaunas<em>Python · gradient optimization</em></a></li>
     <li><a href="#data"><span>04</span>Signals in the noise<em>Python · R · ML · forecasting · graphs</em></a></li>
-    <li><a href="#network"><span>05</span>Five schools, one red fiber<em>Cisco Packet Tracer · subnetting</em></a></li>
+    <li><a href="#network"><span>05</span>Five schools on fiber optic<em>Cisco Packet Tracer · subnetting · routing</em></a></li>
     <li><a href="#tapkey"><span>06</span>TapKey<em>Swift · Kotlin · NFC</em></a></li>
     <li><a href="#signals"><span>07</span>Signals mapping<em>Kotlin · nearest neighbour</em></a></li>
     <li><a href="#motionhub"><span>08</span>The Motion Hub<em>Flutter · Dart</em></a></li>
@@ -203,7 +203,7 @@
       <button role="tab" aria-selected="false" data-tab="ode">ODE</button>
     </div>
     <canvas data-anim="num" id="num" role="img" aria-label="Animation: ten points move by gradient descent to new recycling-bin locations inside the Kaunas city boundary."></canvas>
-    <figcaption class="stage__note" data-note="num">City boundary and existing bins: project data. Population weights in this animation: illustrative.</figcaption>
+    <figcaption class="stage__note" data-note="num">City boundary and existing bins: project data. The project optimized the Aleksotas district; this runs the same method across the city with illustrative population weights.</figcaption>
   </figure>
 </section>
 
@@ -243,21 +243,21 @@
 </section>
 
 <!-- 05 ─────────────────────────────────────────── -->
-<section class="project project--flip" id="network" style="--acc:var(--red);--acc2:var(--amber)">
+<section class="project project--wide project--net" id="network" style="--acc:var(--red);--acc2:var(--amber)">
   <div class="project__text">
     <p class="kicker">05 / computer networks</p>
-    <h2>Five schools, one red fiber</h2>
-    <p class="lede">School networks in five towns, designed, subnetted and simulated in Cisco Packet Tracer, linked by optical fiber to the district centre.</p>
+    <h2>Five schools on fiber optic</h2>
+    <p class="lede">Networks for five schools (kre, end, pri, dov and agl) and the district centre (garg) with the main server. Designed, subnetted, routed and simulated in Cisco Packet Tracer.</p>
     <ul class="how">
-      <li>Address plan: public <code>172.16.40.0/23</code>, administration <code>192.168.11.64/27</code>, server relations <code>10.10.12.192/27</code> split into /30 router links.</li>
-      <li>Schools with both public and admin networks get their own router; a school with a single network plugs its switch straight into the trunk.</li>
-      <li>PCs on 100 Mbps copper, switches and fiber on 1 Gbps, static routing between routers.</li>
+      <li>Address plan (VLSM): public <code>172.16.40.0/23</code> split into /26 and /27 school networks; administration <code>192.168.11.64/27</code> for dov's admin network and the server link; server relations <code>10.10.12.192/27</code> split into /30 links between routers.</li>
+      <li>The district router Rgarg connects the server, the kre and end switches, and by fiber optic the routers of pri and dov; agl is reached through dov's router.</li>
+      <li>Every router has static routes to the networks it can't see directly. PCs use 100 Mbps copper; fiber and router uplinks run at 1 Gbps.</li>
     </ul>
-    <ul class="chips"><li>Cisco Packet Tracer</li><li>VLSM subnetting</li><li>static routing</li><li>fiber · UTP</li></ul>
+    <ul class="chips"><li>Cisco Packet Tracer</li><li>VLSM subnetting</li><li>static routing</li><li>fiber optic · UTP</li></ul>
     <p class="repos"><a href="https://github.com/zahi1/5-Cities-Networking-Project" target="_blank" rel="noopener">5-Cities-Networking-Project</a></p>
   </div>
-  <figure class="stage stage--tall">
-    <canvas data-anim="fiber" role="img" aria-label="Map of five school networks linked by glowing red fiber with packets moving between them."></canvas>
+  <figure class="stage stage--net">
+    <canvas data-anim="fiber" role="img" aria-label="The Packet Tracer topology: the district router with the server, five schools' switches and PCs, routers linked by fiber optic, and packets moving along their static routes."></canvas>
   </figure>
 </section>
 
@@ -358,7 +358,6 @@
 </main>
 
 <footer class="footer">
-  <p class="footer__big">Every animation on this page runs live in your browser.</p>
   <p class="footer__links">
     <a href="https://github.com/zahi1" target="_blank" rel="noopener">GitHub ↗</a>
     <a href="https://www.linkedin.com/in/elhelouzahi/" target="_blank" rel="noopener">LinkedIn ↗</a>

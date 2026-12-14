@@ -195,6 +195,7 @@ code {
 @keyframes spin { to { --ang: 360deg; } }
 .stage canvas { display: block; width: 100%; height: clamp(300px, 40vw, 480px); }
 .stage--tall canvas { height: clamp(380px, 48vw, 580px); }
+.stage--net canvas { height: clamp(460px, 52vw, 720px); }
 .tabs { display: flex; flex-wrap: wrap; gap: 6px; padding: 12px 12px 0; position: relative; z-index: 2; }
 .tabs button, .stage__controls button {
   font: 600 12px/1 var(--f-mono); color: var(--muted); background: rgba(255,255,255,.04);
@@ -246,6 +247,7 @@ code {
   .project--flip .project__text { order: 0; }
   .stage canvas { height: 340px; }
   .stage--tall canvas { height: 440px; }
+  .stage--net canvas { height: 560px; }
   .cards { grid-template-columns: 1fr; }
 }
 @media (max-width: 480px) {
