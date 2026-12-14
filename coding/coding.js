@@ -138,7 +138,7 @@ ANIM.gas = st => {
   }
   const DEF = {
     simplerpc: { proto: 'SimpleRPC', server: 'SimpleRPC server', midL: ['proxy', 'IGasContainerService'], midR: ['proxy', 'IGasContainerService'],
-      poll: 'GetPressure()', add: a => `AddMass(${a})`, rem: a => `RemoveMass(${a})`, res: v => `${v}`, colL: C.cyan, colR: C.cyan },
+      poll: 'GetPressure()', add: a => `IncreaseMass(${a})`, rem: a => `DecreaseMass(${a})`, res: v => `${v}`, colL: C.cyan, colR: C.cyan, inLim: 150, outLim: 150 },
     grpc: { proto: 'gRPC', server: 'gRPC · Kestrel :5000', midL: ['stub', 'HTTP/2 · protobuf'], midR: ['stub', 'HTTP/2 · protobuf'],
       poll: 'GetContainerState()', add: a => `AddMass({amount:${a}})`, rem: a => `RemoveMass({amount:${a}})`, res: v => `GasContainerState ${v}`, colL: C.violet, colR: C.violet },
     rabbitmq: { proto: 'RabbitMQ', server: 'GasPressure server', poll: 'Call_GetPressure', add: a => `Call_IncreaseMass(${a})`, rem: a => `Call_DecreaseMass(${a})`,
@@ -146,7 +146,10 @@ ANIM.gas = st => {
     rest: { proto: 'REST', server: 'ASP.NET Core API', midL: ['NSwag client', 'HTTP · JSON'], midR: ['NSwag client', 'HTTP · JSON'],
       poll: 'GET /getPressure', add: a => `POST /increaseMass?mass=${a}`, rem: a => `POST /decreaseMass?mass=${a}`, res: v => `200 OK ${v}`, colL: C.lime, colR: C.lime },
     multi: { proto: 'Multi-protocol', server: 'SimpleRPC :5000/gasrpc', midL: ['Input adapter :5002', 'gRPC → SimpleRPC'], midR: ['Output adapter :5001', 'REST → SimpleRPC'],
-      poll: 'GetPressure', add: a => `IncreaseMass(${a})`, rem: a => `DecreaseMass(${a})`, res: v => `${v}`, colL: C.violet, colR: C.lime }
+      // each leg speaks its own protocol: client → adapter, then adapter → container over SimpleRPC
+      poll: 'GetPressure', add: a => `IncreaseMass(${a})`, rem: a => `DecreaseMass(${a})`, res: v => `${v}`, colL: C.violet, colR: C.lime,
+      legs: { inp: { poll: ['gRPC GetPressure', 'RPC GetPressure()'], add: a => [`gRPC IncreaseMass(${a})`, `RPC IncreaseMass(${a})`] },
+              out: { poll: ['GET /getPressure', 'RPC GetPressure()'], rem: a => [`POST /decreaseMass ${a}`, `RPC DecreaseMass(${a})`] } } }
   };
   function layout(w, h) {
     // clients up top, adapters at mid height on the sides, the container in the middle
@@ -176,31 +179,32 @@ ANIM.gas = st => {
   }
   function send(side, dir, label, color, cb) {
     const pts = route(side, dir);
-    packets.push({ pts, d: 0, len: polyLen(pts), label, color, cb, side });
+    packets.push({ pts, d: 0, len: polyLen(pts), seg1: Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]), label, color, cb, side });
   }
   function clientTick(side) {
     if (S.dead) return;
     const D = DEF[mode], col = side === 'inp' ? D.colL : D.colR;
-    send(side, 'req', D.poll, col, () => {
+    send(side, 'req', D.legs ? D.legs[side].poll : D.poll, col, () => {
       const v = P().toFixed(1);
       send(side, 'res', D.res(v), C.dim, () => {
         if (S.dead) return;
         const p = P(), a = rint(1, 4);
-        if (side === 'inp' && p < 100) send('inp', 'req', D.add(a), C.lime, () => serverAdd(a));
-        if (side === 'out' && p > 150) send('out', 'req', D.rem(a), C.magenta, () => serverRem(a));
+        // the client decides with its own threshold; the server enforces the real limits (add < 100, remove > 150)
+        if (side === 'inp' && p < (D.inLim || 100)) send('inp', 'req', D.legs ? D.legs.inp.add(a) : D.add(a), C.lime, () => serverAdd(a));
+        if (side === 'out' && p > (D.outLim || 100)) send('out', 'req', D.legs ? D.legs.out.rem(a) : D.rem(a), C.magenta, () => serverRem(a));
       });
     });
   }
   function serverAdd(a) {
     if (S.dead) return;
     if (P() < 100) { S.m += a; log(`input  · +${a} mass → P=${P().toFixed(1)}`, 'ok'); send('inp', 'res', 'success', C.lime); }
-    else { log('input  · rejected: pressure already ≥ 100', 'warn'); send('inp', 'res', 'denied', C.red); }
+    else { log(`input  · server rejects: P=${P().toFixed(1)} is not below 100`, 'warn'); send('inp', 'res', 'denied', C.red); }
     check();
   }
   function serverRem(a) {
     if (S.dead) return;
     if (P() > 150) { S.m = Math.max(.4, S.m - a); log(`output · −${a} mass → P=${P().toFixed(1)}`, 'ok'); send('out', 'res', 'success', C.lime); }
-    else { log('output · rejected: pressure ≤ 150', 'warn'); send('out', 'res', 'denied', C.red); }
+    else { log(`output · server rejects: P=${P().toFixed(1)} is not above 150`, 'warn'); send('out', 'res', 'denied', C.red); }
     check();
   }
   function check() {
@@ -320,7 +324,8 @@ ANIM.gas = st => {
         k.d += (L.narrow ? 210 : 260) * dt;
         const [x, y] = polyAt(k.pts, k.d);
         dot(ctx, x, y, 3.6, k.color, 14);
-        if (k.label) pill(ctx, k.label, x, y - 15, k.color === C.dim ? C.muted : k.color, L.narrow ? 8.5 : 9.5);
+        const lab = Array.isArray(k.label) ? k.label[k.d < k.seg1 ? 0 : 1] : k.label;
+        if (lab) pill(ctx, lab, x, y - 15, k.color === C.dim ? C.muted : k.color, L.narrow ? 8.5 : 9.5);
         if (k.d >= k.len) { k.cb && k.cb(); return false; }
         return true;
       });
@@ -350,14 +355,14 @@ ANIM.conc = st => {
   function init() {
     const { w, h } = st;
     if (mode === 'csharp') {
-      S = { total: 36, made: 0, buf: [], workers: [0, 1, 2, 3].map(i => ({ i, tok: null, t: 0, state: 'wait' })), res: [], flying: [], prodWait: false, prodT: 0, end: 0, lockT: 0 };
+      S = { total: 24, made: 0, buf: [], workers: [0, 1, 2, 3, 4, 5].map(i => ({ i, tok: null, t: 0, state: 'wait' })), res: [], flying: [], prodWait: false, prodT: 0, end: 0, lockT: 0 };
     } else if (mode === 'openmp') {
       const n = 40; S = { n, cells: Array.from({ length: n }, () => ({ v: Math.random(), done: 0 })), heads: [0, 1, 2, 3].map(i => ({ i, pos: i * 10, t: 0, sum: 0 })),
         queue: [], gate: null, gateT: 0, res: [], flying: [], end: 0 };
     } else if (mode === 'go') {
-      S = { total: 30, made: 0, mainT: 0, dm: [], workers: [0, 1, 2, 3].map(i => ({ i, tok: null, t: 0 })), res: [], flying: [], sel: 0, end: 0, batch: null };
+      S = { total: 30, made: 0, mainT: 0, dm: [], workers: [0, 1, 2, 3, 4].map(i => ({ i, tok: null, t: 0 })), res: [], flying: [], sel: 0, end: 0, batch: null };
     } else {
-      S = { phase: 0, pt: 0, blocks: 6, tpb: 16, vals: Array.from({ length: 96 }, () => Math.random()), counter: 0, hits: [], end: 0 };
+      S = { phase: 0, pt: 0, blocks: 4, tpb: 64, n: 249, vals: Array.from({ length: 256 }, () => Math.random()), counter: 0, hits: [], end: 0 };
     }
   }
   function frameCS(dt, t) {
@@ -365,7 +370,7 @@ ANIM.conc = st => {
     const V = w < 560;   // narrow screens: top-to-bottom flow
     const bx0 = V ? w * .06 : w * .2, bx1 = V ? w * .94 : w * .48, by = V ? h * .34 : h * .52, cw = (bx1 - bx0) / n;
     const prod = V ? [w * .14, h * .12] : [Math.max(w * .09, 46), h * .52];
-    const wy = i => (V ? h * .58 : h * (.2 + i * .2)), wxf = i => (V ? w * (.2 + i * .2) : w * .64);
+    const wy = i => (V ? h * .58 : h * (.12 + i * .15)), wxf = i => (V ? w * (.1 + i * .16) : w * .64);
     const rx = w * .86, ry0 = h * .13, rstep = (h * .78) / 14;
     // producer
     S.prodT -= dt;
@@ -451,9 +456,9 @@ ANIM.conc = st => {
     const { w, h } = st;
     const V = w < 560;
     const main = V ? [w * .5, h * .09] : [w * .08, h * .5], dm = V ? [w * .5, h * .3] : [w * .33, h * .5];
-    const wy = i => (V ? h * .56 : h * (.18 + i * .21)), wxf = i => (V ? w * (.14 + i * .24) : w * .6), rm = V ? [w * .5, h * .8] : [w * .86, h * .5];
+    const wy = i => (V ? h * .56 : h * (.14 + i * .18)), wxf = i => (V ? w * (.1 + i * .2) : w * .6), rm = V ? [w * .5, h * .8] : [w * .86, h * .5];
     S.mainT -= dt;
-    if (S.made < S.total && S.mainT <= 0 && S.dm.length < 8) { const k = newTok(main[0], main[1]); S.dm.push(k); S.made++; S.mainT = .3; S.sel = 1; }
+    if (S.made < S.total && S.mainT <= 0 && S.dm.length < 10) { const k = newTok(main[0], main[1]); S.dm.push(k); S.made++; S.mainT = .3; S.sel = 1; }
     S.workers.forEach(wk => {
       if (!wk.tok && S.dm.length) { wk.tok = S.dm.shift(); wk.t = rnd(.8, 1.5); S.sel = 2; }
       if (wk.tok) { wk.tok.tx = wxf(wk.i); wk.tok.ty = wy(wk.i); move(wk.tok, dt, 5); wk.t -= dt;
@@ -470,8 +475,8 @@ ANIM.conc = st => {
     // channels
     const ch = (a, b, col, name, off = -10) => { line(ctx, [a, b], rgba(col, .25), 6); line(ctx, [a, b], rgba(col, .85), 1.2, [3, 6], -t * 40); txt(ctx, name, (a[0] + b[0]) / 2, (a[1] + b[1]) / 2 + off, { size: 9, color: col, align: 'center' }); };
     ch(main, dm, C.cyan, 'insertCh');
-    for (let i = 0; i < 4; i++) ch(dm, [wxf(i), wy(i)], C.violet, i === 0 ? 'removeCh' : '', -8);
-    for (let i = 0; i < 4; i++) ch([wxf(i), wy(i)], rm, C.lime, i === 3 ? 'filteredCh' : '', 12);
+    for (let i = 0; i < 5; i++) ch(dm, [wxf(i), wy(i)], C.violet, i === 0 ? 'removeCh' : '', -8);
+    for (let i = 0; i < 5; i++) ch([wxf(i), wy(i)], rm, C.lime, i === 4 ? 'filteredCh' : '', 12);
     const back = V ? [rm, [w * .95, rm[1]], [w * .95, main[1]], main] : [rm, [rm[0], h * .9], [main[0], h * .9], main];
     line(ctx, back, rgba(C.amber, .5), 1.2, [3, 6], -t * 40);
     txt(ctx, V ? 'resultToMain' : 'resultToMainChannel', V ? w * .95 - 4 : w * .47, V ? h * .44 : h * .9 + 12, { size: 9, color: C.amber, align: V ? 'right' : 'center' });
@@ -488,7 +493,7 @@ ANIM.conc = st => {
     const { w, h } = st; S.pt += dt;
     const V = w < 560;
     const host = V ? [w * .5, h * .1] : [w * .13, h * .5], gx0 = V ? w * .05 : w * .32, gx1 = V ? w * .95 : w * .94, gy0 = V ? h * .3 : h * .2, gy1 = V ? h * .8 : h * .78;
-    const B = S.blocks, T = S.tpb, bw = (gx1 - gx0) / B, cellH = (gy1 - gy0) / T;
+    const B = S.blocks, T = S.tpb, bw = (gx1 - gx0) / B, side = Math.sqrt(T), cellW = (bw - 14) / side, cellH = (gy1 - gy0) / side;
     const phases = [1.1, 2.4, 1.1, 1.4];
     if (S.pt > phases[S.phase]) { S.pt = 0; S.phase = (S.phase + 1) % 4; if (S.phase === 0) init(); if (S.phase === 1) S.counter = 0; }
     // host
@@ -519,17 +524,18 @@ ANIM.conc = st => {
       rr(ctx, gx0 + b * bw + 3, gy0 - 4, bw - 6, gy1 - gy0 + 8, 6); ctx.strokeStyle = rgba(C.lime, .3); ctx.lineWidth = 1; ctx.stroke();
       txt(ctx, `block ${b}`, gx0 + b * bw + bw / 2, gy0 - 14, { size: 8.5, color: C.dim, align: 'center' });
       for (let k = 0; k < T; k++) {
-        const idx = b * T + k, v = S.vals[idx];
+        const idx = b * T + k, v = S.vals[idx], cx = gx0 + b * bw + 7 + (k % side) * cellW, cy = gy0 + ((k / side) | 0) * cellH;
+        if (idx >= S.n) { ctx.strokeStyle = 'rgba(255,255,255,.12)'; ctx.strokeRect(cx + 1, cy + 1, cellW - 2, cellH - 2); continue; }   // if (idx < numStudents) guard
         let a = .12, col = C.lime;
         if (S.phase === 1) {
-          const wave = S.pt * 2.2 - (k / T) * .4 - b * .03;
+          const wave = S.pt * 2.2 - (((k / side) | 0) / side) * .4 - b * .03;
           if (wave > 0) { a = wave < .4 ? .95 : .45; col = v > THRESH ? C.lime : C.violet; }
           if (wave > .4 && v > THRESH && !S.hits[idx]) { S.hits[idx] = 1; S.counter++; }
         } else if (S.phase >= 2) { a = v > THRESH ? .45 : .1; col = v > THRESH ? C.lime : C.violet; }
-        ctx.fillStyle = rgba(col, a); ctx.fillRect(gx0 + b * bw + 8, gy0 + k * cellH + 1, bw - 16, cellH - 2);
+        ctx.fillStyle = rgba(col, a); ctx.fillRect(cx + 1, cy + 1, cellW - 2, cellH - 2);
       }
     }
-    if (S.phase === 1) txt(ctx, 'idx = blockIdx.x · blockDim.x + threadIdx.x', (gx0 + gx1) / 2, gy1 + 18, { size: 9.5, color: C.muted, align: 'center' });
+    txt(ctx, S.phase === 1 ? 'idx = blockIdx.x · blockDim.x + threadIdx.x' : '249 students · 4 blocks × 64 threads · last 7 threads idle', (gx0 + gx1) / 2, gy1 + 18, { size: 9.5, color: C.muted, align: 'center' });
   }
   return {
     setMode(m) { mode = m; init(); },
@@ -547,7 +553,7 @@ ANIM.num = st => {
   const { ctx } = st; let mode = 'kaunas';
   const note = document.querySelector('[data-note="num"]');
   const NOTES = {
-    kaunas: 'City boundary and existing bins: project data. Population weights in this animation: illustrative.',
+    kaunas: 'City boundary and existing bins: project data. The project optimized the Aleksotas district; this runs the same method across the city with illustrative population weights.',
     roots: 'f(x) = x³ − 2x − 5 · Newton’s tangents vs bisection’s halving bracket (illustrative function).',
     interp: 'Runge’s function: equally spaced nodes oscillate at the edges, Chebyshev nodes do not.',
     ode: 'Two joined bodies shot upward with air drag; they separate at tₛ and fall with their own drag (illustrative parameters).'
@@ -850,58 +856,101 @@ ANIM.graph = st => {
   };
 };
 
-/* ───────────────────────── 5 · five-cities fiber network ───────────────────────── */
+/* ───────────────────────── 5 · five-schools network (Packet Tracer topology) ───────────────────────── */
 ANIM.fiber = st => {
   const { ctx } = st;
-  const NODES = [
-    { id: 'GARG', x: .45, y: .52, router: true, hub: true, v: 14, a: 0 },
-    { id: 'KRE', x: .18, y: .22, router: false, v: 8, a: 0 },
-    { id: 'END', x: .8, y: .26, router: false, v: 12, a: 0 },
-    { id: 'DOV', x: .2, y: .78, router: true, v: 9, a: 6 },
-    { id: 'PRI', x: .74, y: .8, router: true, v: 10, a: 0 }
+  // Topology, addresses and routes from the project report.
+  const N = {
+    Sgarg: { x: .5, y: .07, kind: 'server', name: 'Sgarg', sub: 'server · 192.168.11.81' },
+    Rgarg: { x: .5, y: .25, kind: 'router', name: 'Rgarg', sub: 'district centre (garg)' },
+    kre: { x: .13, y: .3, kind: 'switch', name: 'k1-kre-v', school: 'kre', pcs: 14, net: '172.16.40.192/27', col: C.cyan },
+    end: { x: .88, y: .3, kind: 'switch', name: 'k1-end-v', school: 'end', pcs: 30, net: '172.16.40.64/26', col: C.cyan },
+    Rpri: { x: .28, y: .5, kind: 'router', name: 'Rpri' },
+    pri1: { x: .16, y: .7, kind: 'switch', name: 'k1-pri-v1', school: 'pri', pcs: 8, net: '172.16.40.128/27', col: C.cyan },
+    pri2: { x: .33, y: .74, kind: 'switch', name: 'k2-pri-v2', school: 'pri', pcs: 10, net: '', col: C.cyan },
+    Rdov: { x: .58, y: .53, kind: 'router', name: 'Rdov' },
+    dovv: { x: .5, y: .76, kind: 'switch', name: 'k1-dov-v', school: 'dov', pcs: 18, net: '172.16.40.160/27', col: C.cyan },
+    dova: { x: .67, y: .76, kind: 'switch', name: 'k2-dov-a', school: 'dov · admin', pcs: 10, net: '192.168.11.64/28', col: C.violet },
+    Ragl: { x: .82, y: .53, kind: 'router', name: 'Ragl' },
+    agl: { x: .88, y: .74, kind: 'switch', name: 'k1-agl-v', school: 'agl', pcs: 31, net: '172.16.40.0/26', col: C.cyan }
+  };
+  const LINKS = [
+    ['Sgarg', 'Rgarg', 'admin', '192.168.11.80/30'], ['Rgarg', 'kre', 'cu', 'gw .222'], ['Rgarg', 'end', 'cu', 'gw .126'],
+    ['Rgarg', 'Rpri', 'fiber', '10.10.12.192/30'], ['Rgarg', 'Rdov', 'fiber', '10.10.12.196/30'], ['Rdov', 'Ragl', 'fiber', '10.10.12.200/30'],
+    ['Rpri', 'pri1', 'cu', 'gw .158'], ['pri1', 'pri2', 'cu', ''], ['Rdov', 'dovv', 'cu', 'gw .190'], ['Rdov', 'dova', 'cu', 'gw 192.168.11.78'], ['Ragl', 'agl', 'cu', 'gw .62']
   ];
-  const LINKS = [[0, 1], [0, 2], [0, 3], [0, 4]];
-  let topo = [], packets = [], pt = 0;
+  // static routes on Rgarg (report, routing table of the district router)
+  const RGARG = { pri1: '172.16.40.128/27 via 10.10.12.194', pri2: '172.16.40.128/27 via 10.10.12.194', agl: '172.16.40.0/26 via 10.10.12.198',
+    dovv: '172.16.40.160/27 via 10.10.12.198', dova: '192.168.11.64/28 via 10.10.12.198' };
+  const adj = {}; LINKS.forEach(([a, b]) => { (adj[a] = adj[a] || []).push(b); (adj[b] = adj[b] || []).push(a); });
+  const pathTo = (a, b) => { const prev = { [a]: null }, q = [a]; while (q.length) { const n = q.shift(); if (n === b) break; (adj[n] || []).forEach(m => { if (!(m in prev)) { prev[m] = n; q.push(m); } }); } const p = []; for (let n = b; n; n = prev[n]) p.unshift(n); return p; };
+  const schools = ['kre', 'end', 'pri1', 'pri2', 'dovv', 'dova', 'agl'];
+  let packets = [], pt = .3, hud = ['', ''], fs = 10;
+  const P = id => [N[id].x * st.w, N[id].y * st.h];
+  const shownPcs = id => Math.min(N[id].pcs, st.w < 560 ? 4 : 7);
+  function pcSpot(id, k) { const [x, y] = P(id), n = shownPcs(id), sp = Math.min(st.w * .022, 16); return [x + (k - (n - 1) / 2) * sp, y + Math.max(30, st.h * .07)]; }
+  function icon(id) {
+    const n = N[id], [x, y] = P(id);
+    if (n.kind === 'router') {
+      dot(ctx, x, y, 13, '#14060a'); ctx.strokeStyle = C.red; ctx.lineWidth = 1.6; ctx.beginPath(); ctx.arc(x, y, 13, 0, TAU); ctx.stroke();
+      for (let k = 0; k < 4; k++) { const a = k * TAU / 4 + Math.PI / 4; line(ctx, [[x + Math.cos(a) * 3, y + Math.sin(a) * 3], [x + Math.cos(a) * 9, y + Math.sin(a) * 9]], C.red, 1.5); }
+    } else if (n.kind === 'switch') {
+      rr(ctx, x - 16, y - 8, 32, 16, 3); ctx.fillStyle = '#0d0d18'; ctx.fill(); ctx.strokeStyle = rgba(n.col, .9); ctx.lineWidth = 1.3; ctx.stroke();
+      for (let k = 0; k < 5; k++) dot(ctx, x - 10 + k * 5, y, 1.3, n.col);
+    } else {
+      rr(ctx, x - 10, y - 15, 20, 30, 3); ctx.fillStyle = '#0d0d18'; ctx.fill(); ctx.strokeStyle = C.violet; ctx.lineWidth = 1.3; ctx.stroke();
+      for (let k = 0; k < 4; k++) line(ctx, [[x - 6, y - 9 + k * 6], [x + 6, y - 9 + k * 6]], rgba(C.violet, .8), 1);
+    }
+  }
+  function pcs(id) {
+    const n = N[id]; if (!n.pcs) return; const [x, y] = P(id), shown = shownPcs(id);
+    for (let k = 0; k < shown; k++) {
+      const [px, py] = pcSpot(id, k);
+      line(ctx, [[x, y + 8], [px, py - 6]], 'rgba(255,255,255,.12)', 1);
+      rr(ctx, px - 5, py - 6, 10, 7, 1.5); ctx.strokeStyle = rgba(n.col, .85); ctx.lineWidth = 1; ctx.stroke(); line(ctx, [[px - 3, py + 3], [px + 3, py + 3]], rgba(n.col, .7), 1);
+    }
+    txt(ctx, `${n.pcs} PCs${n.net && st.w >= 560 ? ' · ' + n.net : ''}`, x, y + Math.max(30, st.h * .07) + 16, { size: fs * .85, color: C.muted, align: 'center' });
+  }
   return {
-    resize(w, h) {
-      const R = seeded(9); topo = [];
-      for (let k = 0; k < 9; k++) { const pts = [], yb = h * (k + .5) / 9, amp = 10 + R() * 18, fr = .004 + R() * .006, phs = R() * 6; for (let x = -10; x <= w + 10; x += 12) pts.push([x, yb + Math.sin(x * fr + phs) * amp + Math.sin(x * fr * 2.3) * amp * .4]); topo.push(pts); }
-    },
+    resize(w) { fs = clamp(w / 95, 7.5, 11); },
     frame(dt, t) {
       const { w, h } = st; ctx.clearRect(0, 0, w, h);
-      topo.forEach(p => line(ctx, p, 'rgba(255,255,255,.035)', 1));
-      const P = n => [n.x * w, n.y * h];
-      // fiber
-      LINKS.forEach(([a, b], i) => {
-        const A = P(NODES[a]), B = P(NODES[b]);
-        line(ctx, [A, B], rgba(C.red, .16), 9); glow(ctx, C.red, 14); line(ctx, [A, B], rgba(C.red, .95), 2.2); noGlow(ctx);
-        for (let q = 0; q < 3; q++) { const f = ((t * .35 + q / 3 + i * .13) % 1); const x = lerp(A[0], B[0], f), y = lerp(A[1], B[1], f); dot(ctx, x, y, 2.4, '#ffd0d6', 12); }
+      ctx.strokeStyle = 'rgba(255,255,255,0.03)'; ctx.lineWidth = 1;
+      for (let x = 0; x < w; x += 32) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
+      for (let y = 0; y < h; y += 32) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+      // links
+      LINKS.forEach(([a, b, type, lab]) => {
+        const A = P(a), B = P(b);
+        if (type === 'fiber') {
+          line(ctx, [A, B], rgba(C.red, .16), 10); glow(ctx, C.red, 14); line(ctx, [A, B], rgba(C.red, .95), 2.4); noGlow(ctx);
+          for (let q = 0; q < 3; q++) { const f = (t * .3 + q / 3) % 1; dot(ctx, lerp(A[0], B[0], f), lerp(A[1], B[1], f), 2.2, '#ffd3da', 10); }
+        } else line(ctx, [A, B], type === 'admin' ? rgba(C.violet, .8) : 'rgba(255,255,255,.32)', type === 'admin' ? 1.6 : 1.2, b === 'pri2' ? [4, 4] : null);
+        if (lab && w > 520) { const mx = (A[0] + B[0]) / 2, my = (A[1] + B[1]) / 2; txt(ctx, lab, mx + 6, my - 6, { size: fs * .82, color: type === 'fiber' ? '#ff8a9b' : C.dim }); }
       });
-      // hosts on UTP
-      NODES.forEach((n, ni) => {
-        const [x, y] = P(n), tot = n.v + n.a, rad = n.hub ? 54 : 40;
-        for (let k = 0; k < tot; k++) {
-          const ang = k / tot * TAU + t * .15 * (ni % 2 ? 1 : -1), hx = x + Math.cos(ang) * rad, hy = y + Math.sin(ang) * rad * .62;
-          line(ctx, [[x, y], [hx, hy]], 'rgba(255,255,255,.07)', 1);
-          ctx.fillStyle = k < n.v ? rgba(C.cyan, .85) : rgba(C.violet, .95); ctx.fillRect(hx - 2.5, hy - 2, 5, 4);
-        }
+      // packets: a PC talks to the server or to another school; routers forward by static routes
+      pt -= dt;
+      if (pt <= 0) {
+        pt = 1.4; const s = schools[rint(0, schools.length - 1)]; let d = Math.random() < .45 ? 'Sgarg' : schools[rint(0, schools.length - 1)];
+        if (d === s) d = 'Sgarg';
+        const hops = pathTo(s, d), pts = [pcSpot(s, rint(0, shownPcs(s) - 1)), ...hops.map(P)];
+        if (d !== 'Sgarg') pts.push(pcSpot(d, rint(0, shownPcs(d) - 1)));
+        packets.push({ pts, d: 0, len: polyLen(pts) });
+        hud = [`${N[s].school.split(' ')[0]} PC → ${hops.map(id => N[id].name).join(' → ')}${d === 'Sgarg' ? '' : ' → PC'}`, hops.includes('Rgarg') && RGARG[d] ? `Rgarg static route: ${RGARG[d]}` : ''];
+      }
+      packets = packets.filter(p => { p.d += dt * clamp(w * .32, 150, 320); const [x, y] = polyAt(p.pts, p.d); dot(ctx, x, y, 3.6, '#fff', 16); return p.d < p.len; });
+      // nodes and labels
+      Object.keys(N).forEach(id => { icon(id); pcs(id); const n = N[id], [x, y] = P(id);
+        const ly = n.kind === 'switch' ? y - 16 : n.kind === 'server' ? y : y + 24, lx = n.kind === 'server' ? x + 18 : x;
+        txt(ctx, n.name, lx, ly, { size: fs, color: C.text, align: n.kind === 'server' ? 'left' : 'center', weight: 600 });
+        if (n.sub) txt(ctx, n.sub, lx, ly + fs + 3, { size: fs * .85, color: n.kind === 'server' ? C.violet : '#ff8a9b', align: n.kind === 'server' ? 'left' : 'center' });
+        if (n.school && n.kind === 'switch' && id !== 'pri2' && id !== 'dova') txt(ctx, n.school.toUpperCase(), x, y - 16 - fs - 4, { size: fs * 1.15, fam: DISPLAY, weight: 600, color: C.amber, align: 'center' });
+        if (id === 'dova') txt(ctx, 'ADMIN', x, y - 16 - fs - 4, { size: fs, fam: MONO, weight: 600, color: C.violet, align: 'center' });
       });
-      // packets between schools via the district centre
-      pt -= dt; if (pt <= 0) { pt = .7; const s = rint(1, 4); let d = rint(1, 4); if (d === s) d = s === 4 ? 1 : s + 1; packets.push({ path: [P(NODES[s]), P(NODES[0]), P(NODES[d])], d: 0 }); }
-      packets = packets.filter(p => { p.d += dt * 260; const L = polyLen(p.path); const [x, y] = polyAt(p.path, p.d); dot(ctx, x, y, 3.4, '#fff', 16); return p.d < L; });
-      // nodes
-      NODES.forEach(n => {
-        const [x, y] = P(n);
-        if (n.router) { dot(ctx, x, y, n.hub ? 15 : 11, '#14060a'); ctx.strokeStyle = C.red; ctx.lineWidth = 1.6; ctx.beginPath(); ctx.arc(x, y, n.hub ? 15 : 11, 0, TAU); ctx.stroke();
-          for (let k = 0; k < 4; k++) { const a = k * TAU / 4 + Math.PI / 4; line(ctx, [[x + Math.cos(a) * 3, y + Math.sin(a) * 3], [x + Math.cos(a) * 8, y + Math.sin(a) * 8]], C.red, 1.4); } }
-        else { rr(ctx, x - 13, y - 8, 26, 16, 3); ctx.fillStyle = '#14060a'; ctx.fill(); ctx.strokeStyle = C.red; ctx.lineWidth = 1.4; ctx.stroke(); for (let k = 0; k < 4; k++) dot(ctx, x - 7 + k * 4.6, y, 1.3, C.amber); }
-        txt(ctx, n.id + (n.hub ? ' · district centre' : ''), x, y + (n.hub ? 30 : 24), { size: 10, color: C.text, align: 'center', weight: 600 });
-      });
-      // legend
-      const lx = 14, ly = h - 58;
-      [[C.cyan, 'public · 172.16.40.0/23'], [C.violet, 'admin · 192.168.11.64/27'], [C.red, 'server relations · 10.10.12.192/27 · fiber 1 Gbps']].forEach(([c, s], i) => {
-        ctx.fillStyle = c; ctx.fillRect(lx, ly + i * 16 - 3, 10, 6); txt(ctx, s, lx + 16, ly + i * 16, { size: 9.5, color: C.muted });
-      });
+      // HUD + legend
+      txt(ctx, hud[0], 14, h - 30, { size: fs, color: C.text, weight: 600 });
+      if (hud[1]) txt(ctx, hud[1], 14, h - 14, { size: fs * .9, color: '#ff8a9b' });
+      const lx = w - 14; [['fiber optic · 1 Gbps', C.red], ['copper UTP · 100 Mbps to PCs', 'rgba(255,255,255,.6)'], ['admin network', C.violet]].forEach(([s, c], i) => {
+        txt(ctx, s, lx, 16 + i * (fs + 6), { size: fs * .9, color: C.muted, align: 'right' }); ctx.fillStyle = c; ctx.fillRect(lx - ctx.measureText(s).width - 22, 13 + i * (fs + 6), 14, 3); });
     }
   };
 };
@@ -986,68 +1035,110 @@ ANIM.signals = st => {
   };
 };
 
-/* ───────────────────────── 8 · The Motion Hub ───────────────────────── */
+/* ───────────────────────── 8 · The Motion Hub (iPhone mock-up) ───────────────────────── */
 ANIM.motion = st => {
   const { ctx } = st; let idx = 0, scrollT = 0, hearts = [], liked = false, likes = 1200 + rint(0, 800);
   const PAL = [[C.magenta, C.violet], [C.cyan, C.blue], [C.amber, C.red], [C.lime, C.cyan], [C.violet, C.magenta]];
   const users = ['@kaunas.moves', '@zahi.he', '@vilnius.crew', '@hiphop.lab', '@salsa.daily'];
-  function dancer(x, y, s, t, ph) {
-    // y = feet line; s = body height. Angles in radians, 0 = pointing down.
+  const tracks = ['original sound · kaunas.moves', 'Afro house mix', 'original sound · vilnius.crew', 'Boom bap 92 bpm', 'Salsa caliente'];
+  function silhouette(x, y, s, t, ph, rim) {
+    // y = feet line, s = body height
     const beat = t * 5.2 + ph, bounce = Math.abs(Math.sin(beat)) * s * .05;
-    const hip = [x + Math.sin(beat * .5) * s * .07, y - s * .5 - bounce];
-    const neck = [hip[0] + Math.sin(beat * .5 + .6) * s * .05, hip[1] - s * .32];
-    const seg = (p, ang, len) => [p[0] + Math.sin(ang) * len, p[1] + Math.cos(ang) * len];
-    ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = 'rgba(255,255,255,.95)'; ctx.lineWidth = Math.max(3, s * .06);
-    glow(ctx, 'rgba(255,255,255,.6)', 10);
+    const hip = [x + Math.sin(beat * .5) * s * .07, y - s * .5 - bounce], neck = [hip[0] + Math.sin(beat * .5 + .6) * s * .05, hip[1] - s * .32];
+    const seg = (p, a, l) => [p[0] + Math.sin(a) * l, p[1] + Math.cos(a) * l];
     const limb = (from, a1, l1, a2, l2) => { const j = seg(from, a1, l1), e = seg(j, a2, l2); ctx.beginPath(); ctx.moveTo(from[0], from[1]); ctx.lineTo(j[0], j[1]); ctx.lineTo(e[0], e[1]); ctx.stroke(); };
-    // legs: alternate steps
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = '#08080e'; ctx.fillStyle = '#08080e'; glow(ctx, rim, 14);
+    ctx.lineWidth = s * .075;
     limb(hip, .25 + Math.sin(beat) * .35, s * .26, .05 + Math.max(0, Math.sin(beat)) * .6, s * .26);
     limb(hip, -.25 + Math.sin(beat + Math.PI) * .35, s * .26, -.05 - Math.max(0, Math.sin(beat + Math.PI)) * .6, s * .26);
-    // torso + head
-    ctx.beginPath(); ctx.moveTo(hip[0], hip[1]); ctx.lineTo(neck[0], neck[1]); ctx.stroke();
-    // arms: big swings, one up one down
+    ctx.lineWidth = s * .12; ctx.beginPath(); ctx.moveTo(hip[0], hip[1]); ctx.lineTo(neck[0], neck[1]); ctx.stroke();
+    ctx.lineWidth = s * .06;
     limb(neck, 2.2 + Math.sin(beat) * .9, s * .2, 2.6 + Math.sin(beat + 1) * 1.1, s * .19);
     limb(neck, -2.2 + Math.sin(beat + Math.PI) * .9, s * .2, -2.6 + Math.sin(beat + Math.PI + 1) * 1.1, s * .19);
+    ctx.beginPath(); ctx.arc(neck[0] + Math.sin(beat) * s * .02, neck[1] - s * .11, s * .085, 0, TAU); ctx.fill();
     noGlow(ctx);
-    dot(ctx, neck[0] + Math.sin(beat) * s * .02, neck[1] - s * .1, s * .075, '#fff');
+  }
+  function heart(x, y, s, col) { ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(x, y + s * .45); ctx.bezierCurveTo(x - s, y - s * .1, x - s * .6, y - s, x, y - s * .45); ctx.bezierCurveTo(x + s * .6, y - s, x + s, y - s * .1, x, y + s * .45); ctx.fill(); }
+  function card(k, x, y, w, h, t) {
+    const [c1, c2] = PAL[k % PAL.length];
+    ctx.fillStyle = '#06060b'; ctx.fillRect(x, y, w, h);
+    const g = ctx.createRadialGradient(x + w * .5, y + h * .32, 0, x + w * .5, y + h * .32, h * .7); g.addColorStop(0, rgba(c1, .95)); g.addColorStop(.45, rgba(c2, .45)); g.addColorStop(1, 'rgba(6,6,11,1)');
+    ctx.fillStyle = g; ctx.fillRect(x, y, w, h);
+    ctx.globalCompositeOperation = 'lighter';
+    for (let b = 0; b < 2; b++) { const sw = Math.sin(t * .8 + b * 2 + k) * w * .12, bx = x + w * (b ? .78 : .22); ctx.beginPath(); ctx.moveTo(bx - 6, y); ctx.lineTo(bx + 6, y); ctx.lineTo(bx + sw + w * .22, y + h * .78); ctx.lineTo(bx + sw - w * .22, y + h * .78); ctx.closePath(); ctx.fillStyle = rgba('#ffffff', .07); ctx.fill(); }
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = rgba(c1, .25); ctx.beginPath(); ctx.ellipse(x + w * .5, y + h * .73, w * .3, h * .025, 0, 0, TAU); ctx.fill();
+    silhouette(x + w * .5, y + h * .73, h * .4, t, k * 1.7, c1);
+    return [c1, c2];
   }
   return {
     resize() {},
     frame(dt, t) {
       const { w, h } = st; ctx.clearRect(0, 0, w, h); scrollT += dt;
-      if (scrollT > 3.4) { scrollT = 0; idx++; liked = false; likes = 900 + rint(0, 3000); }
-      if (!liked && scrollT > 1.5) { liked = true; likes++; for (let k = 0; k < 7; k++) hearts.push({ x: 0, y: 0, vx: rnd(-20, 20), vy: rnd(-90, -50), life: 1, s: rnd(.6, 1.2) }); }
-      const ph = Math.min(h * .92, 460), pw = ph * .5, px = w / 2, py = h / 2;
-      // side feature labels
-      if (w > 560) {
-        [['Provider state', -1, .25], ['video_player', 1, .3], ['image_picker', -1, .62], ['13+ sign-up check', 1, .7]].forEach(([s, side, yy], i) => {
-          const x = px + side * (pw / 2 + 26) + side * Math.sin(t + i) * 4; pill(ctx, s, x + side * 50, h * yy + Math.sin(t * .8 + i) * 6, [C.magenta, C.cyan, C.amber, C.lime][i], 10);
-        });
-      }
-      rr(ctx, px - pw / 2, py - ph / 2, pw, ph, 26); ctx.fillStyle = '#0a0a12'; ctx.fill(); ctx.strokeStyle = 'rgba(255,255,255,.25)'; ctx.lineWidth = 1.5; ctx.stroke();
-      const sx = px - pw / 2 + 7, sy = py - ph / 2 + 7, sw = pw - 14, shh = ph - 14;
-      ctx.save(); rr(ctx, sx, sy, sw, shh, 20); ctx.clip();
-      const off = ease(clamp((scrollT - 3.0) / .4, 0, 1));
-      for (let k = 0; k < 2; k++) {
-        const card = idx + k, [c1, c2] = PAL[card % PAL.length], y = sy + (k - off) * shh;
-        const g = ctx.createLinearGradient(sx, y, sx + sw, y + shh); g.addColorStop(0, rgba(c1, .55)); g.addColorStop(1, rgba(c2, .35)); ctx.fillStyle = '#07070d'; ctx.fillRect(sx, y, sw, shh); ctx.fillStyle = g; ctx.fillRect(sx, y, sw, shh);
-        for (let b = 0; b < 12; b++) { const bh = (Math.sin(t * 8 + b * .9 + card) * .5 + .5) * shh * .08; ctx.fillStyle = 'rgba(255,255,255,.25)'; ctx.fillRect(sx + 14 + b * 6, y + shh - 58 - bh, 3.5, bh); }
-        dancer(sx + sw * .46, y + shh * .74, shh * .5, t, card * 1.7);
-        txt(ctx, users[card % users.length], sx + 14, y + shh - 36, { size: Math.max(10, sw * .055), color: '#fff', weight: 600, fam: SANS });
-        txt(ctx, '#dance #flutter', sx + 14, y + shh - 20, { size: Math.max(9, sw * .045), color: 'rgba(255,255,255,.8)', fam: SANS });
-      }
+      if (scrollT > 3.6) { scrollT = 0; idx++; liked = false; likes = 900 + rint(0, 3000); }
+      if (!liked && scrollT > 1.6) { liked = true; likes++; for (let k = 0; k < 7; k++) hearts.push({ x: 0, y: 0, vx: rnd(-22, 22), vy: rnd(-95, -50), life: 1, s: rnd(.6, 1.2) }); }
+      const ph = Math.min(h * .93, 520), pw = ph * .49, px = w / 2, py = h / 2, R = pw * .17;
+      if (w > 560) [['Provider state', -1, .25], ['video_player', 1, .3], ['image_picker', -1, .64], ['13+ sign-up check', 1, .7]].forEach(([s, side, yy], i) =>
+        pill(ctx, s, px + side * (pw / 2 + 80) + Math.sin(t + i) * 4, h * yy + Math.sin(t * .8 + i) * 6, [C.magenta, C.cyan, C.amber, C.lime][i], 10));
+      // iPhone body: side buttons, titanium frame, black bezel
+      ctx.fillStyle = '#3a3a44';
+      [[-1, .2, .045], [-1, .28, .08], [-1, .38, .08]].forEach(([s, yy, hh]) => { rr(ctx, px - pw / 2 - 3, py - ph / 2 + ph * yy, 4, ph * hh, 2); ctx.fill(); });
+      rr(ctx, px + pw / 2 - 1, py - ph / 2 + ph * .3, 4, ph * .12, 2); ctx.fill();
+      const fg = ctx.createLinearGradient(px - pw / 2, 0, px + pw / 2, 0); fg.addColorStop(0, '#5a5a66'); fg.addColorStop(.5, '#26262e'); fg.addColorStop(1, '#4e4e5a');
+      rr(ctx, px - pw / 2, py - ph / 2, pw, ph, R); ctx.fillStyle = fg; ctx.fill();
+      rr(ctx, px - pw / 2 + 3, py - ph / 2 + 3, pw - 6, ph - 6, R - 3); ctx.fillStyle = '#000'; ctx.fill();
+      const bez = pw * .045, sx = px - pw / 2 + bez, sy = py - ph / 2 + bez, sw = pw - bez * 2, sh = ph - bez * 2;
+      ctx.save(); rr(ctx, sx, sy, sw, sh, R - bez); ctx.clip();
+      const off = ease(clamp((scrollT - 3.2) / .4, 0, 1)), tabH = sh * .105, vidH = sh - tabH;
+      let cols = PAL[0];
+      for (let k = 0; k < 2; k++) { const c = card(idx + k, sx, sy + (k - off) * vidH, sw, vidH, t); if (k === 0) cols = c; }
+      // top tabs
+      const ty = sy + sh * .075;
+      txt(ctx, 'Following', px - sw * .14, ty, { size: sw * .042, color: 'rgba(255,255,255,.6)', align: 'center', fam: SANS, weight: 500 });
+      txt(ctx, 'For You', px + sw * .14, ty, { size: sw * .046, color: '#fff', align: 'center', fam: SANS, weight: 700 });
+      ctx.fillStyle = '#fff'; ctx.fillRect(px + sw * .14 - 10, ty + sw * .035, 20, 2);
       // right rail
-      const rx = sx + sw - 24, ry = sy + shh * .52;
-      const hs = liked ? 1 + Math.max(0, .4 - (scrollT - 1.5)) : 1;
-      ctx.save(); ctx.translate(rx, ry); ctx.scale(hs, hs); ctx.fillStyle = liked ? C.red : 'rgba(255,255,255,.9)';
-      ctx.beginPath(); ctx.moveTo(0, 6); ctx.bezierCurveTo(-12, -2, -8, -13, 0, -6); ctx.bezierCurveTo(8, -13, 12, -2, 0, 6); ctx.fill(); ctx.restore();
-      txt(ctx, (likes / 1000).toFixed(1) + 'k', rx, ry + 16, { size: 9, color: '#fff', align: 'center' });
-      [['💬', 40], ['↗', 76]].forEach(([s, o]) => { dot(ctx, rx, ry + o + 6, 11, 'rgba(255,255,255,.15)'); txt(ctx, s, rx, ry + o + 6, { size: 11, color: '#fff', align: 'center', fam: SANS }); });
-      hearts = hearts.filter(q => { q.x += q.vx * dt; q.y += q.vy * dt; q.life -= dt * .9; ctx.globalAlpha = Math.max(0, q.life); ctx.fillStyle = C.red; ctx.beginPath(); const X = rx + q.x, Y = ry + q.y; ctx.moveTo(X, Y + 4 * q.s); ctx.bezierCurveTo(X - 8 * q.s, Y - 1, X - 5 * q.s, Y - 9 * q.s, X, Y - 4 * q.s); ctx.bezierCurveTo(X + 5 * q.s, Y - 9 * q.s, X + 8 * q.s, Y - 1, X, Y + 4 * q.s); ctx.fill(); ctx.globalAlpha = 1; return q.life > 0; });
-      // tab bar
-      ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fillRect(sx, sy + shh - 10, sw, 10);
+      const rx = sx + sw - sw * .1, ry = sy + vidH * .42, gap = vidH * .095;
+      dot(ctx, rx, ry, sw * .06, cols[0]); ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(rx, ry, sw * .06, 0, TAU); ctx.stroke();
+      dot(ctx, rx, ry + sw * .06, sw * .022, C.red); txt(ctx, '+', rx, ry + sw * .06, { size: sw * .035, color: '#fff', align: 'center', weight: 700 });
+      const hs = liked ? 1 + Math.max(0, .45 - (scrollT - 1.6)) : 1;
+      heart(rx, ry + gap, sw * .05 * hs, liked ? C.red : '#fff');
+      txt(ctx, (likes / 1000).toFixed(1) + 'k', rx, ry + gap + sw * .055, { size: sw * .032, color: '#fff', align: 'center', fam: SANS, weight: 600 });
+      rr(ctx, rx - sw * .045, ry + gap * 2 - sw * .035, sw * .09, sw * .065, sw * .025); ctx.fillStyle = '#fff'; ctx.fill();
+      txt(ctx, '348', rx, ry + gap * 2 + sw * .055, { size: sw * .032, color: '#fff', align: 'center', fam: SANS, weight: 600 });
+      ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.moveTo(rx - sw * .04, ry + gap * 3 + sw * .02); ctx.lineTo(rx + sw * .045, ry + gap * 3 - sw * .015); ctx.lineTo(rx - sw * .01, ry + gap * 3 - sw * .05); ctx.closePath(); ctx.fill();
+      txt(ctx, 'Share', rx, ry + gap * 3 + sw * .055, { size: sw * .032, color: '#fff', align: 'center', fam: SANS, weight: 600 });
+      const dx = rx, dyy = sy + vidH * .9, dr = sw * .055;
+      ctx.save(); ctx.translate(dx, dyy); ctx.rotate(t * 1.6); dot(ctx, 0, 0, dr, '#16161e'); ctx.strokeStyle = 'rgba(255,255,255,.25)'; ctx.lineWidth = 1;
+      for (let k = 1; k < 3; k++) { ctx.beginPath(); ctx.arc(0, 0, dr * k / 3, 0, Math.PI * 1.2); ctx.stroke(); } dot(ctx, 0, 0, dr * .4, cols[0]); ctx.restore();
+      hearts = hearts.filter(q => { q.x += q.vx * dt; q.y += q.vy * dt; q.life -= dt * .9; ctx.globalAlpha = Math.max(0, q.life); heart(rx + q.x, ry + gap + q.y, 7 * q.s, C.red); ctx.globalAlpha = 1; return q.life > 0; });
+      // caption + music marquee
+      const cx0 = sx + sw * .05, cy0 = sy + vidH * .8;
+      txt(ctx, ['@kaunas.moves', '@zahi.he', '@vilnius.crew', '@hiphop.lab', '@salsa.daily'][idx % 5], cx0, cy0, { size: sw * .046, color: '#fff', fam: SANS, weight: 700 });
+      txt(ctx, 'new choreo 🔥 #dance #flutter', cx0, cy0 + sw * .065, { size: sw * .038, color: 'rgba(255,255,255,.9)', fam: SANS });
+      ctx.save(); ctx.beginPath(); ctx.rect(cx0, cy0 + sw * .1, sw * .62, sw * .06); ctx.clip();
+      const mq = '♪ ' + tracks[idx % 5] + '     ♪ ' + tracks[idx % 5]; txt(ctx, mq, cx0 - ((t * 30) % (sw * .7)), cy0 + sw * .13, { size: sw * .036, color: '#fff', fam: SANS }); ctx.restore();
+      // playback progress + tab bar (Home · Upload · Profile)
+      ctx.fillStyle = 'rgba(255,255,255,.25)'; ctx.fillRect(sx, sy + vidH - 2, sw, 2); ctx.fillStyle = '#fff'; ctx.fillRect(sx, sy + vidH - 2, sw * (scrollT / 3.6), 2);
+      ctx.fillStyle = '#000'; ctx.fillRect(sx, sy + vidH, sw, tabH);
+      const tyb = sy + vidH + tabH * .34;
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.6; const hx = sx + sw * .2;
+      ctx.beginPath(); ctx.moveTo(hx - 7, tyb + 6); ctx.lineTo(hx - 7, tyb - 1); ctx.lineTo(hx, tyb - 7); ctx.lineTo(hx + 7, tyb - 1); ctx.lineTo(hx + 7, tyb + 6); ctx.closePath(); ctx.stroke();
+      txt(ctx, 'Home', hx, tyb + 15, { size: sw * .03, color: '#fff', align: 'center', fam: SANS, weight: 600 });
+      const ux = px; rr(ctx, ux - 15, tyb - 9, 30, 19, 6); ctx.fillStyle = C.cyan; ctx.fill(); rr(ctx, ux - 13, tyb - 9, 30, 19, 6); ctx.fillStyle = C.red; ctx.fill(); rr(ctx, ux - 14, tyb - 9, 28, 19, 6); ctx.fillStyle = '#fff'; ctx.fill();
+      txt(ctx, '+', ux, tyb + .5, { size: 15, color: '#000', align: 'center', weight: 700, fam: SANS });
+      const prx = sx + sw * .8; ctx.beginPath(); ctx.arc(prx, tyb - 3, 4, 0, TAU); ctx.stroke(); ctx.beginPath(); ctx.arc(prx, tyb + 9, 8, Math.PI * 1.15, Math.PI * 1.85); ctx.stroke();
+      txt(ctx, 'Profile', prx, tyb + 15, { size: sw * .03, color: 'rgba(255,255,255,.7)', align: 'center', fam: SANS, weight: 600 });
       ctx.restore();
-      rr(ctx, px - 24, py - ph / 2 + 12, 48, 8, 4); ctx.fillStyle = '#000'; ctx.fill();
+      // Dynamic Island, status bar, home indicator
+      rr(ctx, px - sw * .17, sy + sh * .016, sw * .34, sh * .042, sh * .021); ctx.fillStyle = '#000'; ctx.fill();
+      const sby = sy + sh * .037;
+      txt(ctx, '9:41', sx + sw * .14, sby, { size: sw * .045, color: '#fff', align: 'center', fam: SANS, weight: 700 });
+      const bx = sx + sw * .86; for (let k = 0; k < 4; k++) { ctx.fillStyle = '#fff'; ctx.fillRect(bx - 34 + k * 4, sby + 4 - (k + 1) * 2.2, 3, (k + 1) * 2.2); }
+      rr(ctx, bx - 4, sby - 5, 20, 10, 3); ctx.strokeStyle = 'rgba(255,255,255,.7)'; ctx.lineWidth = 1; ctx.stroke(); rr(ctx, bx - 2.5, sby - 3.5, 14, 7, 1.5); ctx.fillStyle = '#fff'; ctx.fill();
+      ctx.fillRect(bx + 16.5, sby - 2, 1.5, 4);
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.4; for (let k = 1; k <= 2; k++) { ctx.beginPath(); ctx.arc(bx - 11, sby + 4, k * 3.4, -Math.PI * .75, -Math.PI * .25); ctx.stroke(); }
+      rr(ctx, px - sw * .17, sy + sh - 7, sw * .34, 4, 2); ctx.fillStyle = 'rgba(255,255,255,.85)'; ctx.fill();
     }
   };
 };
